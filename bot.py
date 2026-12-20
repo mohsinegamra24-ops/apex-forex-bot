@@ -9,13 +9,13 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-# --- Settings (can be customized anytime) ---
+# --- Settings ---
 PAIRS = ["EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "XAU/USD"]
 TIMEFRAME = "1h"           # Options: 15min, 30min, 1h, 4h, 1day
-OUTPUT_SIZE = 260          # Candles fetched (enough for EMA 200 to stabilize)
+OUTPUT_SIZE = 260          # Enough candles for EMA 200 to stabilize
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 STATE_FILE = Path("state.json")
-REQUEST_SPACING_SEC = 2.0  # Keeps requests well below Twelve Data's 8/min limit
+REQUEST_SPACING_SEC = 2.0  # Stays safely under Twelve Data's 8/min free limit
 
 
 def get_env(name: str, required: bool = True) -> str:
@@ -74,6 +74,7 @@ def fetch_candles(symbol: str, api_key: str) -> list[dict]:
         "symbol": symbol,
         "interval": TIMEFRAME,
         "outputsize": OUTPUT_SIZE,
+        "timezone": "UTC",
         "apikey": api_key,
     })
     url = f"https://api.twelvedata.com/time_series?{params}"
@@ -91,7 +92,6 @@ def fetch_candles(symbol: str, api_key: str) -> list[dict]:
             "low": float(row["low"]),
             "close": float(row["close"]),
         })
-    # Sort oldest -> newest regardless of API order
     candles.sort(key=lambda c: c["datetime"])
     return candles
 
@@ -121,8 +121,7 @@ def calc_rsi(closes: list[float], period: int = 14) -> list[float | None]:
     def to_rsi(ag: float, al: float) -> float:
         if al == 0.0:
             return 100.0 if ag > 0 else 50.0
-        rs = ag / al
-        return 100.0 - (100.0 / (1.0 + rs))
+        return 100.0 - (100.0 / (1.0 + (ag / al)))
 
     rsi_vals: list[float | None] = [None] * period + [to_rsi(avg_gain, avg_loss)]
     for i in range(period, len(gains)):
@@ -155,8 +154,15 @@ def fmt_price(symbol: str, value: float) -> str:
     return f"{value:.5f}"
 
 
+def fmt_utc_time(dt_str: str) -> str:
+    cleaned = dt_str.strip()
+    if len(cleaned) == 19 and cleaned.endswith(":00"):
+        cleaned = cleaned[:16]
+    return f"{cleaned} UTC"
+
+
 def analyze_pair(symbol: str, candles: list[dict]) -> dict:
-    # Drop the newest candle (may still be forming) to avoid repainting signals
+    # Drop the latest candle (still forming) to prevent repainting signals
     closed = candles[:-1]
     if len(closed) < 210:
         raise RuntimeError(f"Insufficient closed candles for {symbol}: {len(closed)}")
@@ -169,7 +175,6 @@ def analyze_pair(symbol: str, candles: list[dict]) -> dict:
     atr = calc_atr(closed, 14)
 
     curr_close = closes[-1]
-    curr_dt = closed[-1]["datetime"]
     e20_curr, e20_prev = ema20[-1], ema20[-2]
     e50_curr, e50_prev = ema50[-1], ema50[-2]
     e200_curr = ema200[-1]
@@ -183,7 +188,7 @@ def analyze_pair(symbol: str, candles: list[dict]) -> dict:
 
     result = {
         "symbol": symbol,
-        "candle_time": curr_dt,
+        "candle_time": closed[-1]["datetime"],
         "close": curr_close,
         "ema20": e20_curr,
         "ema50": e50_curr,
@@ -208,35 +213,28 @@ def analyze_pair(symbol: str, candles: list[dict]) -> dict:
 
 
 def generate_ai_summary(info: dict, gemini_key: str, is_test: bool = False) -> str:
+    sym = info["symbol"]
     if is_test:
         prompt = (
-            f"Write exactly 2 concise English sentences summarizing the current market bias for {info['symbol']} ({TIMEFRAME}). "
-            f"Use ONLY these verified figures (do not invent any price targets, stop losses, or numbers): "
-            f"Close={fmt_price(info['symbol'], info['close'])}, "
-            f"EMA20={fmt_price(info['symbol'], info['ema20'])}, "
-            f"EMA50={fmt_price(info['symbol'], info['ema50'])}, "
-            f"EMA200={fmt_price(info['symbol'], info['ema200'])}, "
-            f"RSI(14)={info['rsi']:.1f}, "
-            f"ATR(14)={fmt_price(info['symbol'], info['atr'])}. "
-            f"No markdown, no bullet points, plain text only."
+            f"Write ONE short English sentence (max 15 words) summarizing the current bias for {sym} ({TIMEFRAME}). "
+            f"Use only these values: Close {fmt_price(sym, info['close'])}, "
+            f"EMA20 {fmt_price(sym, info['ema20'])}, EMA50 {fmt_price(sym, info['ema50'])}, "
+            f"EMA200 {fmt_price(sym, info['ema200'])}, RSI {info['rsi']:.1f}. "
+            f"Plain text only, end with a period, no markdown."
         )
     else:
         prompt = (
-            f"Write exactly 2 concise English sentences explaining the technical rationale for this {info['direction']} setup "
-            f"on {info['symbol']} ({TIMEFRAME}). "
-            f"Use ONLY these verified figures (do not invent news or extra numbers): "
-            f"Entry={fmt_price(info['symbol'], info['entry'])}, "
-            f"EMA20={fmt_price(info['symbol'], info['ema20'])}, "
-            f"EMA50={fmt_price(info['symbol'], info['ema50'])}, "
-            f"EMA200={fmt_price(info['symbol'], info['ema200'])}, "
-            f"RSI(14)={info['rsi']:.1f}, "
-            f"ATR(14)={fmt_price(info['symbol'], info['atr'])}. "
-            f"No guarantees, no markdown, no bullet points, plain text only."
+            f"Write ONE short English sentence (max 15 words) explaining this {info['direction']} setup on {sym} ({TIMEFRAME}). "
+            f"Use only these values: Entry {fmt_price(sym, info['entry'])}, "
+            f"EMA20 {fmt_price(sym, info['ema20'])}, EMA50 {fmt_price(sym, info['ema50'])}, "
+            f"EMA200 {fmt_price(sym, info['ema200'])}, RSI {info['rsi']:.1f}. "
+            f"Plain text only, no guarantees, end with a period, no markdown."
         )
 
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 120},
+        # High ceiling ensures internal thinking tokens never cut off the final sentence
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024},
     }
     headers = {"x-goog-api-key": gemini_key}
 
@@ -246,11 +244,21 @@ def generate_ai_summary(info: dict, gemini_key: str, is_test: bool = False) -> s
             try:
                 data = http_post_json(url, payload, headers=headers)
                 candidates = data.get("candidates") or []
-                if candidates:
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    text = "".join(p.get("text", "") for p in parts).strip()
-                    if text:
-                        return " ".join(text.split())
+                if not candidates:
+                    continue
+                cand = candidates[0]
+                finish_reason = cand.get("finishReason", "")
+                parts = cand.get("content", {}).get("parts", [])
+                # Skip internal reasoning parts if present
+                text = " ".join(
+                    p.get("text", "").strip()
+                    for p in parts
+                    if p.get("text") and not p.get("thought")
+                ).strip()
+                text = " ".join(text.split())
+                if text and finish_reason == "STOP":
+                    return text if text.endswith((".", "!", "?")) else f"{text}."
+                print(f"[WARN] Incomplete response from {model} (finishReason={finish_reason})")
             except RuntimeError as exc:
                 err_text = str(exc)
                 print(f"[WARN] Gemini model {model} attempt {attempt + 1} failed: {err_text}")
@@ -259,55 +267,49 @@ def generate_ai_summary(info: dict, gemini_key: str, is_test: bool = False) -> s
                     continue
                 break
 
-    bias = "bullish" if info["close"] > info["ema200"] else "bearish"
+    # Safe one-line fallback if Gemini is rate-limited or returns incomplete output
+    trend = "above" if info["close"] > info["ema200"] else "below"
     if is_test:
-        return (
-            f"Price trades {bias} relative to EMA200 ({fmt_price(info['symbol'], info['ema200'])}) "
-            f"with EMA20 at {fmt_price(info['symbol'], info['ema20'])} versus EMA50 at {fmt_price(info['symbol'], info['ema50'])}. "
-            f"RSI(14) reads {info['rsi']:.1f} with ATR(14) volatility near {fmt_price(info['symbol'], info['atr'])}."
-        )
-    return (
-        f"EMA20 crossed {'above' if info['direction'] == 'BUY' else 'below'} EMA50 in alignment with the "
-        f"{bias} EMA200 trend filter ({fmt_price(info['symbol'], info['ema200'])}). "
-        f"Momentum is confirmed at RSI(14) {info['rsi']:.1f} with ATR-based risk sizing ({fmt_price(info['symbol'], info['atr'])})."
-    )
+        if info["rsi"] >= 60:
+            mom = "bullish"
+        elif info["rsi"] <= 40:
+            mom = "bearish"
+        else:
+            mom = "neutral"
+        return f"Price sits {trend} EMA200 with {mom} momentum (RSI {info['rsi']:.1f})."
+    cross = "above" if info["direction"] == "BUY" else "below"
+    return f"EMA20 crossed {cross} EMA50 {trend} EMA200 with RSI at {info['rsi']:.1f}."
 
 
 def build_message(info: dict, summary: str, is_test: bool = False) -> str:
     sym = html.escape(info["symbol"])
     tf = html.escape(TIMEFRAME.upper())
-    candle_time = html.escape(info["candle_time"])
+    candle_utc = html.escape(fmt_utc_time(info["candle_time"]))
     safe_summary = html.escape(summary)
-
-    disclaimer = (
-        "⚠️ <i>Automated AI-assisted technical analysis (Gemini AI) for informational purposes only. "
-        "Not financial advice. Trade at your own risk.</i>"
-    )
+    disclaimer = "⚠️ <i>AI-assisted analysis, not financial advice.</i>"
 
     if is_test:
         return (
-            f"🧪 <b>SYSTEM TEST — {sym} ({tf}) SNAPSHOT</b>\n\n"
-            f"• <b>Close Price:</b> <code>{fmt_price(info['symbol'], info['close'])}</code>\n"
-            f"• <b>EMA 20 / 50 / 200:</b> <code>{fmt_price(info['symbol'], info['ema20'])}</code> / "
+            f"🧪 <b>TEST — {sym} ({tf})</b>\n"
+            f"Price: <code>{fmt_price(info['symbol'], info['close'])}</code> | "
+            f"RSI: <code>{info['rsi']:.1f}</code>\n"
+            f"EMA 20/50/200: <code>{fmt_price(info['symbol'], info['ema20'])}</code> / "
             f"<code>{fmt_price(info['symbol'], info['ema50'])}</code> / "
             f"<code>{fmt_price(info['symbol'], info['ema200'])}</code>\n"
-            f"• <b>RSI (14):</b> <code>{info['rsi']:.1f}</code>\n"
-            f"• <b>ATR (14):</b> <code>{fmt_price(info['symbol'], info['atr'])}</code>\n"
-            f"• <b>Candle Time (UTC):</b> {candle_time}\n\n"
-            f"<b>AI Market Summary:</b>\n{safe_summary}\n\n"
+            f"ATR: <code>{fmt_price(info['symbol'], info['atr'])}</code> | {candle_utc}\n\n"
+            f"{safe_summary}\n\n"
             f"{disclaimer}"
         )
 
-    is_buy = info["direction"] == "BUY"
-    header_icon = "🟢" if is_buy else "🔴"
+    icon = "🟢" if info["direction"] == "BUY" else "🔴"
     return (
-        f"{header_icon} <b>{info['direction']} SIGNAL — {sym} ({tf})</b>\n\n"
-        f"• <b>Entry:</b> <code>{fmt_price(info['symbol'], info['entry'])}</code>\n"
-        f"• <b>Stop Loss (SL):</b> <code>{fmt_price(info['symbol'], info['sl'])}</code>\n"
-        f"• <b>Take Profit 1 (TP1):</b> <code>{fmt_price(info['symbol'], info['tp1'])}</code> (1:1.5)\n"
-        f"• <b>Take Profit 2 (TP2):</b> <code>{fmt_price(info['symbol'], info['tp2'])}</code> (1:2.0)\n"
-        f"• <b>RSI (14):</b> <code>{info['rsi']:.1f}</code> | <b>Candle (UTC):</b> {candle_time}\n\n"
-        f"<b>Technical Summary:</b>\n{safe_summary}\n\n"
+        f"{icon} <b>{info['direction']} {sym} ({tf})</b>\n"
+        f"Entry: <code>{fmt_price(info['symbol'], info['entry'])}</code> | "
+        f"SL: <code>{fmt_price(info['symbol'], info['sl'])}</code>\n"
+        f"TP1: <code>{fmt_price(info['symbol'], info['tp1'])}</code> | "
+        f"TP2: <code>{fmt_price(info['symbol'], info['tp2'])}</code>\n"
+        f"RSI: <code>{info['rsi']:.1f}</code> | {candle_utc}\n\n"
+        f"{safe_summary}\n\n"
         f"{disclaimer}"
     )
 
@@ -332,7 +334,7 @@ def main() -> None:
     chat_id = get_env("TELEGRAM_CHAT_ID")
     mode = os.environ.get("RUN_MODE", "normal").strip().lower()
 
-    print(f"[INFO] Starting Forex Signal Bot | mode={mode} | timeframe={TIMEFRAME} | utc={datetime.now(timezone.utc).isoformat()}")
+    print(f"[INFO] Start | mode={mode} | tf={TIMEFRAME} | utc={datetime.now(timezone.utc).isoformat()}")
 
     if mode == "test_report":
         candles = fetch_candles(PAIRS[0], twelve_key)
@@ -340,7 +342,7 @@ def main() -> None:
         summary = generate_ai_summary(info, gemini_key, is_test=True)
         msg = build_message(info, summary, is_test=True)
         send_telegram(bot_token, chat_id, msg)
-        print(f"[OK] Test snapshot sent for {PAIRS[0]}")
+        print(f"[OK] Test message sent for {PAIRS[0]} | candle_utc={info['candle_time']}")
         return
 
     state = load_state()
@@ -354,13 +356,14 @@ def main() -> None:
             candles = fetch_candles(symbol, twelve_key)
             info = analyze_pair(symbol, candles)
             print(
-                f"[SCAN] {symbol} | candle={info['candle_time']} | close={fmt_price(symbol, info['close'])} "
-                f"| RSI={info['rsi']:.1f} | signal={info['direction'] or 'NONE'}"
+                f"[SCAN] {symbol} | candle={info['candle_time']} UTC | "
+                f"close={fmt_price(symbol, info['close'])} | RSI={info['rsi']:.1f} | "
+                f"signal={info['direction'] or 'NONE'}"
             )
             if not info["direction"]:
                 continue
             if last_sent.get(symbol) == info["candle_time"]:
-                print(f"[SKIP] Signal already sent for {symbol} at {info['candle_time']}")
+                print(f"[SKIP] Already sent {symbol} at {info['candle_time']} UTC")
                 continue
 
             summary = generate_ai_summary(info, gemini_key, is_test=False)
@@ -373,9 +376,9 @@ def main() -> None:
             sent_count += 1
             time.sleep(1.5)
         except Exception as exc:
-            print(f"[ERROR] Failed processing {symbol}: {exc}", file=sys.stderr)
+            print(f"[ERROR] Failed {symbol}: {exc}", file=sys.stderr)
 
-    print(f"[DONE] Scan finished. Signals sent: {sent_count}")
+    print(f"[DONE] Signals sent: {sent_count}")
 
 
 if __name__ == "__main__":
